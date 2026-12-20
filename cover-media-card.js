@@ -25,6 +25,10 @@
  *       buttons:                   # per-player button override
  *         - play_pause
  *         - power
+ *     - entity: media_player.tv_input
+ *       name: TV
+ *       entity_overrides:          # route a control to a different entity
+ *         volume: media_player.living_room_sonos
  *   buttons:                       # default: [play_pause, power]
  *     - play_pause
  *     - previous
@@ -121,6 +125,13 @@ const TRANSLATIONS = {
     entity: 'Entity', display_name: 'Display name',
     group_members: 'Group members',
     group_members_desc: 'Works best between speakers of the same brand',
+    overrides: 'Overrides',
+    volume_control: 'Volume control',
+    volume_control_desc: 'Control the volume of a different entity instead, e.g. route a TV input to the Sonos actually producing the sound',
+    power_control: 'Power control',
+    power_control_desc: 'Control the power of a different entity instead',
+    poster_lookup: 'Look up TMDB poster',
+    poster_lookup_disabled: 'Add a TMDB API key under Art to use this',
     add_player: 'Add player',
     row_volume_down: 'Volume down', row_volume_up: 'Volume up',
     row_previous: 'Previous', row_play_pause: 'Play / Pause', row_next: 'Next',
@@ -136,6 +147,9 @@ const TRANSLATIONS = {
     art_fill: 'Fill',
     art_fit: 'Fit',
     edge_to_edge: 'Edge to edge', padding: 'Padding',
+    tmdb_api_key: 'TMDB API key',
+    tmdb_api_key_desc_pre: 'Free API key from ',
+    tmdb_api_key_desc_post: '. Used to look up a real poster for the current title.',
     section_general: 'General',
     volume_step: 'Volume step',
     volume_step_desc: 'How much the volume changes per button press',
@@ -177,6 +191,13 @@ const TRANSLATIONS = {
     entity: 'Entiteit', display_name: 'Weergavenaam',
     group_members: 'Groepsleden',
     group_members_desc: 'Werkt het beste tussen speakers van hetzelfde merk',
+    overrides: 'Overrides',
+    volume_control: 'Volumebediening',
+    volume_control_desc: 'Bedien in plaats daarvan het volume van een andere entiteit, bijvoorbeeld een tv-ingang doorsturen naar de Sonos die het geluid daadwerkelijk produceert',
+    power_control: 'Aan/uit-bediening',
+    power_control_desc: 'Bedien in plaats daarvan het aan/uit van een andere entiteit',
+    poster_lookup: 'TMDB-poster opzoeken',
+    poster_lookup_disabled: 'Voeg een TMDB API-sleutel toe onder Coverafbeelding om dit te gebruiken',
     add_player: 'Speler toevoegen',
     row_volume_down: 'Volume omlaag', row_volume_up: 'Volume omhoog',
     row_previous: 'Vorige', row_play_pause: 'Afspelen / pauzeren', row_next: 'Volgende',
@@ -192,6 +213,9 @@ const TRANSLATIONS = {
     art_fill: 'Vullen',
     art_fit: 'Passend',
     edge_to_edge: 'Randloos', padding: 'Padding',
+    tmdb_api_key: 'TMDB API-sleutel',
+    tmdb_api_key_desc_pre: 'Gratis API-sleutel via ',
+    tmdb_api_key_desc_post: '. Wordt gebruikt om een echte poster op te zoeken voor de huidige titel.',
     section_general: 'Algemeen',
     volume_step: 'Volumestap',
     volume_step_desc: 'Hoeveel het volume wijzigt per druk op de knop',
@@ -258,6 +282,90 @@ const _appLogoUrl = (appName) => {
   return `https://raw.githubusercontent.com/klaptafel/ha-cover-media-card/main/apps/${slug}.png`;
 };
 
+// TMDB poster lookup (opt-in per player via poster_lookup: true). Cache and
+// in-flight requests are module-level, shared by every player/card instance
+// on the page, and only live for the session (no persistence).
+const _tmdbPosterCache   = new Map(); // `${language}::${title}` -> posterUrl | null
+const _tmdbPosterPending = new Map(); // same key -> Promise<string|null>
+const _tmdbCacheKey = (language, title) => `${language}::${title.trim().toLowerCase()}`;
+
+// Punctuation-insensitive compare only: strips/space-normalizes colons,
+// dashes and quotes so a source app dropping one (e.g. "Springsteen Deliver
+// Me from Nowhere" vs TMDB's own "Springsteen: Deliver Me from Nowhere")
+// still counts as exact. Deliberately NOT fuzzy beyond that: a missing word
+// (e.g. a dropped sequel number) still correctly falls through to "no match".
+const _normalizeTitle = (s) => s
+  .toLowerCase()
+  .replace(/['’‘]/g, '')
+  .replace(/[:"“”\-–—,.!?]/g, ' ')
+  .replace(/\s+/g, ' ')
+  .trim();
+
+async function _fetchTmdbPoster(apiKey, language, title) {
+  const url = `https://api.themoviedb.org/3/search/multi?api_key=${encodeURIComponent(apiKey)}`
+    + `&language=${encodeURIComponent(language)}&query=${encodeURIComponent(title)}`;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`TMDB ${res.status}`);
+  const data = await res.json();
+  const needle = _normalizeTitle(title);
+  const candidates = (data.results || []).filter(r => r.media_type === 'movie' || r.media_type === 'tv');
+  // Only an unambiguous exact match (against the localized title or the
+  // original-language title, either can match depending on what the source
+  // app reports) is trusted; 0 or 2+ matches means "don't guess", not "pick one".
+  const exact = candidates.filter(r => {
+    const localized = _normalizeTitle(r.title || r.name || '');
+    const original   = _normalizeTitle(r.original_title || r.original_name || '');
+    return localized === needle || original === needle;
+  });
+  let winner = null;
+  if (exact.length === 1) {
+    winner = exact[0];
+  } else if (exact.length > 1) {
+    // Still not guessing between two genuinely close candidates (e.g. the
+    // 1991 and 2017 "Beauty and the Beast"), but a title collision is
+    // often one well-known work plus TMDB catalog noise (an old short, an
+    // unrelated indie with the same name), e.g. "Chicken Little" 2005 at
+    // ~10x the popularity of the next entry. Only treat that as resolved
+    // when the gap is wide enough that it isn't really a close call.
+    const byPopularity = [...exact].sort((a, b) => b.popularity - a.popularity);
+    const [top, runnerUp] = byPopularity;
+    if (top.popularity >= 5 * (runnerUp.popularity || 0.0001)) winner = top;
+  } else if (candidates.length === 1) {
+    // No exact string match at all (e.g. the source adds a sequel number
+    // TMDB's own title doesn't carry, "Ice Age 4: Continental Drift" vs
+    // "Ice Age: Continental Drift"), but TMDB's own relevance search
+    // already narrowed the whole query down to a single movie/show, same
+    // trust level as a lone Google-style search result. A genuinely bad
+    // query (typo, nonsense) just returns zero candidates here instead, so
+    // this doesn't risk picking something unrelated.
+    winner = candidates[0];
+  }
+  if (!winner) return null;
+  const posterPath = winner.poster_path;
+  return posterPath ? `https://image.tmdb.org/t/p/w500${posterPath}` : null;
+}
+
+// Resolves `title` to a poster URL (or null) via TMDB, de-duping concurrent
+// requests for the same key. Returns the cached value synchronously on a
+// cache hit; otherwise returns null (caller's existing fallback art stays
+// shown) and invokes `onResolve` once the lookup settles. A fetch failure
+// (bad key, offline, rate limit) is deliberately never cached, so it's
+// retried next time this title comes up rather than stuck for the session.
+function _resolveTmdbPoster(apiKey, language, title, onResolve) {
+  const key = _tmdbCacheKey(language, title);
+  if (_tmdbPosterCache.has(key)) return _tmdbPosterCache.get(key);
+  let pending = _tmdbPosterPending.get(key);
+  if (!pending) {
+    pending = _fetchTmdbPoster(apiKey, language, title)
+      .then((url) => { _tmdbPosterCache.set(key, url); return url; })
+      .catch(() => null)
+      .finally(() => _tmdbPosterPending.delete(key));
+    _tmdbPosterPending.set(key, pending);
+  }
+  pending.then(onResolve);
+  return null;
+}
+
 // Convert a ratio string like "9:16" to a padding-bottom percentage (h/w * 100)
 const _ratioPct = (ratio) => {
   const [w, h] = ratio.split(':').map(Number);
@@ -287,15 +395,15 @@ const BUTTON_DEFS = {
   },
   volume_up: {
     icon: () => mkIcon('mdi:volume-high'),
-    label: 'Volume up', feature: F.VOLUME_SET | F.VOLUME_STEP,
+    label: 'Volume up', feature: F.VOLUME_SET | F.VOLUME_STEP, group: 'volume',
   },
   volume_down: {
     icon: () => mkIcon('mdi:volume-medium'),
-    label: 'Volume down', feature: F.VOLUME_SET | F.VOLUME_STEP,
+    label: 'Volume down', feature: F.VOLUME_SET | F.VOLUME_STEP, group: 'volume',
   },
   power: {
     icon: () => mkIcon('mdi:power'),
-    label: 'Power', feature: F.TURN_ON | F.TURN_OFF,
+    label: 'Power', feature: F.TURN_ON | F.TURN_OFF, group: 'power',
   },
   group: {
     icon: () => mkIcon('mdi:speaker-multiple'),
@@ -451,6 +559,8 @@ class CoverMediaCard extends HTMLElement {
     this._lastTrackKey       = null;
     this._lastBtnStateKey    = null;
     this._lastContentType    = null;
+    this._lastTmdbTitle      = null;
+    this._tmdbPosterUrl      = null;
     this._pending            = {};
     this._visibleCache       = new Map();
     this._playerVisibleCache = new Map();
@@ -503,6 +613,15 @@ class CoverMediaCard extends HTMLElement {
   get _tr()      { return TRANSLATIONS[this._hass?.language] || TRANSLATIONS.en; }
   get _grouped() { return (this._attr('group_members')?.length ?? 0) > 1; }
   _attr(a)       { return this._state?.attributes?.[a] ?? null; }
+
+  // entity_overrides lets a control (volume, power) act on a different
+  // entity than the player itself, e.g. routing a TV input's volume to the
+  // Sonos actually producing the sound. Falls back to the player entity.
+  _ctrlEntity(group) {
+    return this._config.players[this._playerIdx]?.entity_overrides?.[group] ?? this._player;
+  }
+  _ctrlState(group) { return this._hass?.states[this._ctrlEntity(group)] ?? null; }
+  _ctrlAttr(group, a) { return this._ctrlState(group)?.attributes?.[a] ?? null; }
 
   _toggleVal(attr) {
     const p    = this._pending[attr];
@@ -858,20 +977,21 @@ class CoverMediaCard extends HTMLElement {
 
   // ── Services ────────────────────────────────────────────────────────────────
 
-  _call(svc, data = {}) {
-    if (!this._hass || !this._player) return;
-    this._hass.callService('media_player', svc, { entity_id: this._player, ...data });
+  _call(svc, data = {}, entity = this._player) {
+    if (!this._hass || !entity) return;
+    this._hass.callService('media_player', svc, { entity_id: entity, ...data });
   }
   _playPause() { this._call('media_play_pause'); }
   _next()        { this._call('media_next_track'); }
   _prev()        { this._call('media_previous_track'); }
   _power() {
-    const st        = this._state?.state;
-    const supported = this._attr('supported_features') ?? 0;
+    const entity    = this._ctrlEntity('power');
+    const st        = this._ctrlState('power')?.state;
+    const supported = this._ctrlAttr('power', 'supported_features') ?? 0;
     if (st === 'off' || !st) {
-      if (supported & F.TURN_ON) this._call('turn_on');
+      if (supported & F.TURN_ON) this._call('turn_on', {}, entity);
     } else {
-      this._call(supported & F.TURN_OFF ? 'turn_off' : 'media_stop');
+      this._call(supported & F.TURN_OFF ? 'turn_off' : 'media_stop', {}, entity);
     }
   }
 
@@ -897,15 +1017,16 @@ class CoverMediaCard extends HTMLElement {
   }
 
   _volAdj(delta) {
-    const supported = this._attr('supported_features') ?? 0;
+    const entity    = this._ctrlEntity('volume');
+    const supported = this._ctrlAttr('volume', 'supported_features') ?? 0;
     if (supported & F.VOLUME_SET) {
       const step = this._config.volume_step / 100;
       const next = Math.min(1, Math.max(0,
-        Math.round(((this._attr('volume_level') ?? 0.5) + delta * step) * 100) / 100));
-      this._call('volume_set', { volume_level: next });
+        Math.round(((this._ctrlAttr('volume', 'volume_level') ?? 0.5) + delta * step) * 100) / 100));
+      this._call('volume_set', { volume_level: next }, entity);
       this._flashVol(next);
     } else if (supported & F.VOLUME_STEP) {
-      this._call(delta > 0 ? 'volume_up' : 'volume_down');
+      this._call(delta > 0 ? 'volume_up' : 'volume_down', {}, entity);
       const _sub = this._grouped ? `${this._tr.volume} · ${this._playerName(this._playerIdx)}` : '';
       this._flashStatus(delta > 0 ? this._tr.volume_up_flash : this._tr.volume_down_flash, _sub, 1);
     }
@@ -1051,7 +1172,10 @@ class CoverMediaCard extends HTMLElement {
           // Hide shuffle and repeat for live/linear streams; feature bit may say
           // supported but the operation is meaningless on radio/channel/url content.
           if (isLive && (key === 'shuffle' || key === 'repeat')) return;
-          if (def.feature && (supported & def.feature) === 0) return;
+          // volume/power can be redirected to another entity (entity_overrides);
+          // their feature check then runs against that entity instead.
+          const ctrlSupported = def.group ? (this._ctrlAttr(def.group, 'supported_features') ?? 0) : supported;
+          if (def.feature && (ctrlSupported & def.feature) === 0) return;
         }
         if (this._visibleCache.get(idx) === false) return;
         result.push({ key, ...def, label: this._tr['btn_' + key] ?? def.label });
@@ -1618,9 +1742,32 @@ class CoverMediaCard extends HTMLElement {
 
     const st       = this._state?.state;
     const isActive = st === 'playing';
+
+    // TMDB poster override (opt-in per player). Only re-fires the lookup
+    // when the title itself changes, not on every hass tick.
+    const player        = this._config.players[this._playerIdx];
+    const lookupEnabled = !!(this._config.tmdb_api_key && player?.poster_lookup);
+    const mediaTitle     = this._attr('media_title') || '';
+    if (lookupEnabled && mediaTitle !== this._lastTmdbTitle) {
+      this._lastTmdbTitle = mediaTitle;
+      this._tmdbPosterUrl = mediaTitle ? _resolveTmdbPoster(
+        this._config.tmdb_api_key, this._hass?.language || 'en', mediaTitle,
+        (url) => {
+          // Guard against a stale response for a title that's no longer showing
+          if (this._lastTmdbTitle === mediaTitle) {
+            this._tmdbPosterUrl = url;
+            this._updateCard();
+          }
+        },
+      ) : null;
+    } else if (!lookupEnabled) {
+      this._lastTmdbTitle = null;
+      this._tmdbPosterUrl = null;
+    }
+
     // Ignore stale entity_picture when unavailable; HA keeps old value after disconnect
     const artUrl   = (st === 'unavailable' || st === 'unknown' || !st) ? null :
-      this._attr('entity_picture') || _appLogoUrl(this._attr('app_name'));
+      (lookupEnabled ? this._tmdbPosterUrl : null) || this._attr('entity_picture') || _appLogoUrl(this._attr('app_name'));
     const title    = this._attr('media_title') || '';
 
     // ── Art ───────────────────────────────────────────────
@@ -2047,6 +2194,8 @@ class CoverMediaCardEditor extends HTMLElement {
       .settings-group .srow:last-child,
       .settings-group .radio-group:last-child { border-bottom: none; }
       .srow.srow-disabled { opacity: .45; pointer-events: none; }
+      .srow.srow-stacked { flex-direction: column; align-items: stretch; }
+      .srow-desc a { color: var(--primary-color); }
       .srow-text { flex: 1; }
       .srow-label { font-size: 14px; color: var(--primary-text-color); display: block; }
       .srow-desc  { font-size: 12px; color: var(--secondary-text-color); display: block; margin-top: 1px; }
@@ -2202,16 +2351,22 @@ class CoverMediaCardEditor extends HTMLElement {
   // Generic ha-form row for editor fields; HA-native rendering/validation
   // via the selector object (number/select/text/...) instead of hand-built
   // inputs. Same pattern as notify-dashboard-card.js's _mkFormRow.
-  _mkFormRow(label, selector, value, onChange, { description = null, disabled = false, disabledReason = null } = {}) {
+  // descNode: a pre-built element to use as the description instead of plain
+  // text, e.g. one containing a clickable link. stacked: control goes below
+  // the text instead of beside it, for a field too wide for a side-by-side row.
+  _mkFormRow(label, selector, value, onChange, { description = null, descNode = null, disabled = false, disabledReason = null, width = '120px', stacked = false } = {}) {
     const row = document.createElement('div');
-    row.className = 'srow' + (disabled ? ' srow-disabled' : '');
+    row.className = 'srow' + (disabled ? ' srow-disabled' : '') + (stacked ? ' srow-stacked' : '');
 
     const textWrap = document.createElement('div');
     textWrap.className = 'srow-text';
     textWrap.appendChild(Object.assign(document.createElement('span'), { className: 'srow-label', textContent: label }));
-    const desc = disabled ? disabledReason : description;
-    if (desc) {
-      textWrap.appendChild(Object.assign(document.createElement('span'), { className: 'srow-desc', textContent: desc }));
+    if (disabled && disabledReason) {
+      textWrap.appendChild(Object.assign(document.createElement('span'), { className: 'srow-desc', textContent: disabledReason }));
+    } else if (descNode) {
+      textWrap.appendChild(descNode);
+    } else if (description) {
+      textWrap.appendChild(Object.assign(document.createElement('span'), { className: 'srow-desc', textContent: description }));
     }
     row.appendChild(textWrap);
 
@@ -2220,7 +2375,7 @@ class CoverMediaCardEditor extends HTMLElement {
     form.data = { v: value };
     form.computeLabel = () => '';
     form.disabled = disabled;
-    form.style.cssText = 'flex-shrink:0; width:120px;';
+    form.style.cssText = stacked ? `width:${width}; margin-top:8px;` : `flex-shrink:0; width:${width};`;
     if (this._hass) form.hass = this._hass;
     if (!disabled) {
       form.addEventListener('value-changed', (e) => {
@@ -2666,10 +2821,60 @@ class CoverMediaCardEditor extends HTMLElement {
         textContent: tr.group_members_desc,
       });
 
+      // Overrides: redirect a control to a different entity (entity_overrides,
+      // see this module's own _ctrlEntity comment), or replace the artwork
+      // with a TMDB-looked-up poster (poster_lookup, see _fetchTmdbPoster's
+      // own comment), bundled together since both are ways to override
+      // what this player's own card normally shows/controls.
+      const mkOverrideEntityRow = (labelText, descText, group) => {
+        const form = document.createElement('ha-form');
+        form.schema = [{ name: 'v', selector: { entity: { domain: 'media_player' } } }];
+        form.data   = { v: player.entity_overrides?.[group] || '' };
+        form.computeLabel = () => '';
+        form.addEventListener('value-changed', (e) => {
+          const val = e.detail.value.v;
+          const arr = [...players];
+          const overrides = { ...(arr[idx].entity_overrides || {}) };
+          if (val) overrides[group] = val; else delete overrides[group];
+          arr[idx] = { ...arr[idx] };
+          if (Object.keys(overrides).length) arr[idx].entity_overrides = overrides; else delete arr[idx].entity_overrides;
+          save(arr);
+        });
+        return [
+          Object.assign(document.createElement('div'), { className: 'body-label', textContent: labelText }),
+          Object.assign(document.createElement('div'), { className: 'body-label-sub', textContent: descText }),
+          form,
+        ];
+      };
+
+      const posterLookupDisabled = !this._config.tmdb_api_key;
+      const posterLookupForm = document.createElement('ha-form');
+      posterLookupForm.schema = [{ name: 'v', selector: { boolean: {} } }];
+      posterLookupForm.data   = { v: !!player.poster_lookup };
+      posterLookupForm.computeLabel = () => '';
+      posterLookupForm.disabled = posterLookupDisabled;
+      if (!posterLookupDisabled) {
+        posterLookupForm.addEventListener('value-changed', (e) => {
+          const val = !!e.detail.value.v;
+          const arr = [...players];
+          arr[idx] = { ...arr[idx] };
+          if (val) arr[idx].poster_lookup = true; else delete arr[idx].poster_lookup;
+          save(arr);
+        });
+      }
+
       body.append(
         mkLabel(tr.entity),       entityForm,
         mkLabel(tr.display_name), nameForm,
         groupMembersLabel, groupMembersSub, groupForm,
+        mkLabel(tr.overrides),
+        ...mkOverrideEntityRow(tr.volume_control, tr.volume_control_desc, 'volume'),
+        ...mkOverrideEntityRow(tr.power_control, tr.power_control_desc, 'power'),
+        Object.assign(document.createElement('div'), { className: 'body-label', textContent: tr.poster_lookup }),
+        ...(posterLookupDisabled
+          ? [Object.assign(document.createElement('div'), { className: 'body-label-sub', textContent: tr.poster_lookup_disabled })]
+          : []),
+        posterLookupForm,
       );
 
       entry.appendChild(body);
@@ -2929,6 +3134,26 @@ class CoverMediaCardEditor extends HTMLElement {
         ));
       }
     }
+    const tmdbDesc = Object.assign(document.createElement('span'), { className: 'srow-desc' });
+    tmdbDesc.appendChild(document.createTextNode(tr.tmdb_api_key_desc_pre));
+    tmdbDesc.appendChild(Object.assign(document.createElement('a'), {
+      href: 'https://www.themoviedb.org/settings/api',
+      target: '_blank',
+      rel: 'noopener noreferrer',
+      textContent: 'themoviedb.org/settings/api',
+    }));
+    tmdbDesc.appendChild(document.createTextNode(tr.tmdb_api_key_desc_post));
+    artGroup.appendChild(this._mkFormRow(
+      tr.tmdb_api_key,
+      { text: { type: 'password' } },
+      this._config.tmdb_api_key || '',
+      (val) => {
+        const cfg = { ...this._config };
+        if (val) cfg.tmdb_api_key = val; else delete cfg.tmdb_api_key;
+        this._fireAndRender(cfg);
+      },
+      { descNode: tmdbDesc, width: '100%', stacked: true },
+    ));
 
     root.appendChild(artGroup);
 

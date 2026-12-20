@@ -114,6 +114,35 @@ players:
       - power
 ```
 
+### Entity overrides
+
+Route the `volume` and/or `power` controls to a different entity than the player itself. Useful when the player is a TV input or game console that doesn't report its own volume, but a connected speaker does. Configurable from the card editor too, under a player's own "Overrides" section:
+
+```yaml
+type: custom:cover-media-card
+players:
+  - entity: media_player.living_room_tv
+    name: Living Room
+    entity_overrides:
+      volume: media_player.living_room_sonos
+```
+
+The volume buttons then show, hide, and act based on the override entity's own support and level, not the player's. `power` works the same way.
+
+### Poster lookup
+
+Optionally replace a player's own artwork with a real movie/TV poster looked up via [TMDB](https://www.themoviedb.org/), for whenever a source app's own `entity_picture` is missing, generic, or wrong. Needs a free API key from [themoviedb.org/settings/api](https://www.themoviedb.org/settings/api), set once per card, then enabled per player. Both are also configurable from the card editor (the API key under Art, the per-player toggle under that player's own Overrides section):
+
+```yaml
+type: custom:cover-media-card
+tmdb_api_key: your_api_key_here
+players:
+  - entity: media_player.living_room
+    poster_lookup: true
+```
+
+Only replaces the artwork when a single, confident match is found by title (an exact title match, a title collision clearly won by one well-known result, or a search TMDB's own relevance ranking already narrowed down to one result); otherwise falls back to the player's own picture exactly as before, never guessing. Looked up once per title per browser session (shared across every player/card on the page), not re-fetched on every update.
+
 ### Visibility
 
 Show or hide buttons or player tabs based on any entity state. Visibility accepts a list of conditions: all must be true.
