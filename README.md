@@ -29,11 +29,13 @@ With YAML you can also configure:
 
 ## Installation
 
+<!-- ha-marketplace:exclude-start -->
 [![Open your Home Assistant instance and open a repository inside the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=klaptafel&repository=ha-cover-media-card&category=plugin)
 
 1. Go to **Marketplace** → three-dot menu → **Custom repositories**.
 2. Enter `https://github.com/klaptafel/ha-cover-media-card`, category **Dashboard**, click **Add**.
 3. Find **Cover Media Card** and click **Download**.
+<!-- ha-marketplace:exclude-end -->
 
 ---
 
